@@ -68,11 +68,26 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 	protocol := "ws"
 
 	tConfig := tls.ConfigFromStreamSettings(streamSettings)
+	serverName := ""
 	if tConfig != nil {
+		origin, cover, onering, err := parseOneRing(tConfig.ServerName)
+		if err != nil {
+			return nil, err
+		}
+		if onering && browser_dialer.HasBrowserDialer() {
+			return nil, errors.New("OneRing requires the native WebSocket dialer")
+		}
 		protocol = "wss"
 		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
+		if onering {
+			tlsConfig.ServerName = origin
+			if err := validateOneRingTLS(tlsConfig); err != nil {
+				return nil, err
+			}
+		}
+		serverName = tlsConfig.ServerName
 		dialer.TLSClientConfig = tlsConfig
-		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
+		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil || onering {
 			dialer.NetDialTLSContext = func(_ context.Context, _, addr string) (net.Conn, error) {
 				// Like the NetDial in the dialer
 				var pconn net.Conn
@@ -84,6 +99,15 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 				}
 				if err != nil {
 					return nil, errors.New("failed to dial to dest").Base(err)
+				}
+
+				if onering {
+					conn, err := oneRingTLS(ctx, pconn, tlsConfig, cover)
+					if err != nil {
+						pconn.Close()
+						return nil, err
+					}
+					return conn, nil
 				}
 
 				// TLS and apply the handshake
@@ -106,8 +130,8 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 	if browser_dialer.HasBrowserDialer() {
 		// For Browser Dialer's optimized IP and non-standard port
 		host := wsSettings.Host
-		if host == "" && tConfig.ServerName != "" {
-			host = tConfig.ServerName
+		if host == "" && serverName != "" {
+			host = serverName
 		}
 		if host == "" {
 			host = dest.Address.String()
@@ -135,7 +159,7 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 	// See dialer.DialContext()
 	header.Set("Host", wsSettings.Host)
 	if header.Get("Host") == "" && tConfig != nil {
-		header.Set("Host", tConfig.ServerName)
+		header.Set("Host", serverName)
 	}
 	if header.Get("Host") == "" {
 		header.Set("Host", dest.Address.String())
